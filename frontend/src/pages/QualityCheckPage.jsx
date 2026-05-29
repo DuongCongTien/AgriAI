@@ -1,0 +1,279 @@
+import {
+  AlertTriangle,
+  Camera,
+  CheckCircle,
+  FileImage,
+  Image as ImageIcon,
+  Sparkles,
+  Upload,
+  XCircle,
+} from 'lucide-react';
+import { useRef, useState } from 'react';
+import { getApiErrorMessage } from '../services/api';
+import { qualityApi } from '../services/qualityApi';
+import { REGION_SUGGESTIONS } from '../utils/priceInputs';
+
+const gradeMeta = {
+  grade_1: {
+    label: 'Hạng A',
+    description: 'Chất lượng cao',
+    icon: CheckCircle,
+    color: 'from-green-700 to-green-900',
+  },
+  grade_2: {
+    label: 'Hạng B',
+    description: 'Chất lượng trung bình',
+    icon: AlertTriangle,
+    color: 'from-yellow-600 to-yellow-800',
+  },
+  grade_3: {
+    label: 'Hạng C',
+    description: 'Cần xử lý hoặc chế biến',
+    icon: XCircle,
+    color: 'from-red-700 to-red-900',
+  },
+};
+
+const QualityCheckPage = () => {
+  const [selectedImage, setSelectedImage] = useState(null);
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [cropName, setCropName] = useState('ca chua');
+  const [region, setRegion] = useState('Hà Nội');
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analysisResult, setAnalysisResult] = useState(null);
+  const [error, setError] = useState(null);
+  const fileInputRef = useRef(null);
+
+  const analyzeFile = async (file) => {
+    if (!file) return;
+    setIsAnalyzing(true);
+    setError(null);
+    setAnalysisResult(null);
+
+    try {
+      const result = await qualityApi.checkQuality(file, cropName, region);
+      setAnalysisResult(result);
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'Không thể phân tích ảnh'));
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  const loadFile = (file) => {
+    if (!file || !file.type.startsWith('image/')) return;
+    setSelectedFile(file);
+    setSelectedImage(URL.createObjectURL(file));
+    analyzeFile(file);
+  };
+
+  const handleFileSelect = (event) => {
+    loadFile(event.target.files[0]);
+  };
+
+  const handleDrop = (event) => {
+    event.preventDefault();
+    loadFile(event.dataTransfer.files[0]);
+  };
+
+  const handleReset = () => {
+    setSelectedImage(null);
+    setSelectedFile(null);
+    setAnalysisResult(null);
+    setError(null);
+    setIsAnalyzing(false);
+  };
+
+  const meta = gradeMeta[analysisResult?.quality_grade] || gradeMeta.grade_1;
+  const ResultIcon = meta.icon;
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-3xl font-bold text-gray-900 mb-2">Kiểm Tra Chất Lượng</h1>
+        <p className="text-gray-600">
+          Tải ảnh nông sản lên để hệ thống phân tích chất lượng.
+        </p>
+      </div>
+
+      <div className="grid lg:grid-cols-3 gap-6">
+        <div className="lg:col-span-2 space-y-6">
+          <div className="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
+            <div className="flex items-center space-x-2 mb-6">
+              <ImageIcon className="w-6 h-6 text-green-700" />
+              <h2 className="text-xl font-bold text-gray-900">Hình Ảnh Đầu Vào</h2>
+            </div>
+
+            <div className="grid md:grid-cols-2 gap-4 mb-4">
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-2">
+                  Loại nông sản
+                </label>
+                <select
+                  value={cropName}
+                  onChange={(event) => setCropName(event.target.value)}
+                  className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-green-500 focus:border-transparent"
+                >
+                  <option value="ca chua">Cà chua</option>
+                  <option value="dua chuot">Dưa chuột</option>
+                  <option value="rau muong">Rau muống</option>
+                  <option value="lua">Lúa</option>
+                  <option value="ot">Ớt</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-2">
+                  Khu vực
+                </label>
+                <select
+                  value={region}
+                  onChange={(event) => setRegion(event.target.value)}
+                  className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-green-500 focus:border-transparent"
+                >
+                  {REGION_SUGGESTIONS.map((regionOption) => (
+                    <option key={regionOption} value={regionOption}>
+                      {regionOption}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {!selectedImage ? (
+              <div
+                onDragOver={(event) => event.preventDefault()}
+                onDrop={handleDrop}
+                onClick={() => fileInputRef.current?.click()}
+                className="border-2 border-dashed border-gray-300 rounded-2xl p-12 text-center hover:border-green-500 hover:bg-green-50 transition cursor-pointer"
+              >
+                <div className="flex flex-col items-center space-y-4">
+                  <div className="w-20 h-20 bg-green-100 rounded-full flex items-center justify-center">
+                    <Upload className="w-10 h-10 text-green-700" />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-bold text-gray-900 mb-2">
+                      Kéo thả ảnh vào đây
+                    </h3>
+                    <p className="text-sm text-gray-600 mb-4">
+                      hoặc nhấn để chọn từ thiết bị
+                    </p>
+                    <div className="flex items-center justify-center space-x-4 text-xs text-gray-500">
+                      <span className="flex items-center space-x-1">
+                        <FileImage className="w-4 h-4" />
+                        <span>PNG</span>
+                      </span>
+                      <span className="flex items-center space-x-1">
+                        <FileImage className="w-4 h-4" />
+                        <span>JPG</span>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleFileSelect}
+                  className="hidden"
+                />
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="relative rounded-2xl overflow-hidden bg-gray-100">
+                  <img src={selectedImage} alt="Selected crop" className="w-full h-96 object-cover" />
+                  {isAnalyzing && (
+                    <div className="absolute inset-0 bg-black bg-opacity-50 flex items-center justify-center">
+                      <div className="text-center text-white">
+                        <div className="w-16 h-16 border-4 border-white border-t-transparent rounded-full animate-spin mx-auto mb-4" />
+                        <p className="font-medium">Đang phân tích...</p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+                <div className="flex space-x-3">
+                  <button
+                    onClick={handleReset}
+                    className="flex-1 px-6 py-3 border-2 border-gray-300 rounded-xl hover:border-red-500 hover:text-red-500 transition font-medium"
+                  >
+                    Tải Ảnh Khác
+                  </button>
+                  <button
+                    onClick={() => analyzeFile(selectedFile)}
+                    disabled={isAnalyzing}
+                    className="flex-1 px-6 py-3 bg-green-700 text-white rounded-xl hover:bg-green-800 transition font-medium disabled:bg-gray-300"
+                  >
+                    Phân Tích Lại
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="lg:col-span-1 space-y-6">
+          {error && (
+            <div className="bg-red-50 border border-red-200 rounded-2xl p-6 text-red-700">
+              {error}
+            </div>
+          )}
+
+          {analysisResult ? (
+            <div className={`bg-gradient-to-br ${meta.color} rounded-2xl p-6 text-white`}>
+              <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center space-x-2">
+                  <Sparkles className="w-5 h-5" />
+                  <span className="text-sm font-medium">KẾT QUẢ PHÂN TÍCH</span>
+                </div>
+                <ResultIcon className="w-6 h-6" />
+              </div>
+
+              <div className="mb-6">
+                <div className="text-sm opacity-80 mb-2">Phân loại sản phẩm</div>
+                <div className="text-4xl font-bold mb-2">{meta.label}</div>
+                <div className="text-sm opacity-90">{meta.description}</div>
+              </div>
+
+              <div className="space-y-4 mb-6">
+                <div className="flex items-center justify-between p-3 bg-black/15 rounded-xl">
+                  <span className="text-sm">Lỗi phát hiện</span>
+                  <span className="font-bold">
+                    {analysisResult.defects?.length ? analysisResult.defects.length : 0}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between p-3 bg-black/15 rounded-xl">
+                  <span className="text-sm">Độ tin cậy</span>
+                  <span className="font-bold">
+                    {((analysisResult.confidence ?? 0) * 100).toFixed(1)}%
+                  </span>
+                </div>
+              </div>
+
+              <div className="border-t border-white/25 pt-4">
+                <div className="text-sm opacity-80 mb-2">Giá trị ước tính</div>
+                <div className="text-3xl font-bold">
+                  {analysisResult.suggested_price != null
+                    ? analysisResult.suggested_price.toLocaleString()
+                    : 'N/A'} VND/kg
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="bg-gray-50 rounded-2xl border-2 border-dashed border-gray-300 p-8 text-center">
+              <div className="w-16 h-16 bg-gray-200 rounded-full flex items-center justify-center mx-auto mb-4">
+                <Camera className="w-8 h-8 text-gray-400" />
+              </div>
+              <h3 className="font-bold text-gray-900 mb-2">Chờ Phân Tích</h3>
+              <p className="text-sm text-gray-600">
+                Tải ảnh lên để hệ thống phân tích và hiển thị kết quả.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default QualityCheckPage;

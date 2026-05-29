@@ -1,0 +1,382 @@
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+
+from sqlalchemy import desc
+from sqlalchemy.orm import Session
+
+from app.core.real_data import (
+    WINMART_PRICE_SOURCE_NAME,
+    WINMART_PRICE_URL,
+    age_minutes,
+    cache_status_for,
+    external_circuit_breaker,
+    is_real_cache_record,
+    realtime_error,
+)
+from app.integrations.winmart_price_client import winmart_price_client
+from app.models.crop import Crop
+from app.models.price import MarketPrice
+from app.repositories.common import ensure_crop, normalize_text
+from app.repositories.ingestion_repository import finish_ingestion_log, start_ingestion_log
+from app.repositories.price_repository import bulk_upsert_market_prices
+
+
+class PriceAggregatorService:
+    """WinMart retail-price gateway.
+
+    The DB is treated strictly as cache for records fetched from WinMart.
+    Rows without source URL/name/fetched_at or rows marked mock are not
+    considered valid public data.
+    """
+
+    def refresh_price_for_crop_region(self, db: Session, crop_name: str, region: str | None = None) -> dict:
+        selected_crop = self._clean_crop(crop_name)
+        selected_region = self._clean_region(region)
+        try:
+            records = winmart_price_client.fetch_prices(selected_crop, region=selected_region)
+            result = bulk_upsert_market_prices(db, records)
+            return {
+                "status": "success" if records else "empty",
+                "records_fetched": len(records),
+                "records_saved": result.get("records_saved", 0),
+                "records_updated": result.get("records_updated", 0),
+                "errors": list(result.get("errors") or []),
+                "sources": [WINMART_PRICE_SOURCE_NAME] if records else [],
+                "source_name": WINMART_PRICE_SOURCE_NAME,
+                "source_url": WINMART_PRICE_URL,
+                "fetched_at": datetime.now(),
+                "is_mock": False,
+            }
+        except Exception as exc:
+            return {
+                "status": "failed",
+                "records_fetched": 0,
+                "records_saved": 0,
+                "records_updated": 0,
+                "errors": [str(exc)],
+                "source_name": WINMART_PRICE_SOURCE_NAME,
+                "source_url": WINMART_PRICE_URL,
+                "is_mock": False,
+            }
+
+    def get_best_current_price(
+        self,
+        db: Session,
+        crop_name: str,
+        region: str | None = None,
+        force_refresh: bool = False,
+    ) -> dict:
+        selected_crop = self._clean_crop(crop_name)
+        selected_region = self._clean_region(region)
+        cached_row = self._latest_db_price(db, selected_crop, selected_region)
+
+        if cached_row and not force_refresh:
+            status = cache_status_for(cached_row.FetchedAt, "official_price")
+            if status in {"fresh_cache", "stale_cache"}:
+                warning = (
+                    "Dữ liệu realtime chậm, đang hiển thị cache thật gần nhất."
+                    if status == "stale_cache"
+                    else None
+                )
+                return self._row_to_current_response(
+                    db,
+                    cached_row,
+                    crop_name=selected_crop,
+                    region=selected_region,
+                    cache_status=status,
+                    refresh_result=None,
+                    warning=warning,
+                )
+
+
+
+        # Cache miss hoặc cache expired: tự động thử crawl một lần dù force_refresh=False
+        refresh_result = self.refresh_price_for_crop_region(db, selected_crop, selected_region)
+
+        db.expire_all()
+        live_row = self._latest_db_price(db, selected_crop, selected_region)
+        if refresh_result.get("status") == "success" and live_row:
+            return self._row_to_current_response(
+                db,
+                live_row,
+                crop_name=selected_crop,
+                region=selected_region,
+                cache_status="live",
+                refresh_result=refresh_result,
+            )
+
+        if cached_row:
+            status = cache_status_for(cached_row.FetchedAt, "official_price")
+            warning = None
+            if status == "stale_cache":
+                warning = "Dữ liệu realtime chậm, đang hiển thị cache thật gần nhất."
+            elif status == "miss":
+                warning = "Không lấy được giá mới nhất. Đang hiển thị dữ liệu từ cơ sở dữ liệu."
+            return self._row_to_current_response(
+                db,
+                cached_row,
+                crop_name=selected_crop,
+                region=selected_region,
+                cache_status=status if status != "miss" else "stale_cache",
+                refresh_result=refresh_result,
+                warning=warning,
+            )
+
+        return self._no_realtime_price_response(
+            crop_name=selected_crop,
+            region=selected_region,
+            refresh_result=refresh_result,
+        )
+
+    def get_global_reference_price(self, db: Session, crop_name: str) -> dict | None:
+        return None
+
+
+    def latest_global_references(self, db: Session, limit: int = 8) -> list[dict]:
+        return []
+
+    def get_price_sources_status(self, db: Session) -> dict:
+        valid_count = (
+            db.query(MarketPrice)
+            .filter(
+                MarketPrice.IsMock == False,  # noqa: E712
+                MarketPrice.SourceURL.isnot(None),
+                MarketPrice.SourceName.isnot(None),
+                MarketPrice.FetchedAt.isnot(None),
+            )
+            .count()
+        )
+        return {
+            "sources": [
+                {
+                    "source_name": WINMART_PRICE_SOURCE_NAME,
+                    "source_type": "winmart_retail_price",
+                    "enabled": True,
+                    "configured": True,
+                    "role": "Nguon chinh cho gia ban le nong san trong du an",
+                    "status": external_circuit_breaker.status("winmart_price:ca phe"),
+                },
+                {
+                    "source_name": "MarketPrices DB",
+                    "source_type": "database_cache",
+                    "enabled": True,
+                    "configured": True,
+                    "role": "Cache du lieu that da crawl/API",
+                    "records": valid_count,
+                },
+            ],
+            "cache_ttl_minutes": 180,
+            "checked_at": datetime.now(),
+        }
+
+    def refresh_prices(
+        self,
+        db: Session,
+        *,
+        crop_name: str | None = None,
+        source_name: str | None = None,
+    ) -> dict:
+        selected_crop = self._clean_crop(crop_name or "lua")
+        log = start_ingestion_log(db, "refresh_market_prices", source_name or WINMART_PRICE_SOURCE_NAME)
+        try:
+            result = self.refresh_price_for_crop_region(db, selected_crop, None)
+            finish_ingestion_log(
+                db,
+                log,
+                status="success" if result.get("status") in {"success", "empty"} else "failed",
+                records_fetched=int(result.get("records_fetched") or 0),
+                records_saved=int(result.get("records_saved") or 0) + int(result.get("records_updated") or 0),
+                error_message="; ".join(result.get("errors") or []) or None,
+            )
+            return result
+        except Exception as exc:
+            finish_ingestion_log(db, log, status="failed", error_message=str(exc))
+            return {"status": "failed", "error": str(exc), "records_fetched": 0, "records_saved": 0, "is_mock": False}
+
+    def cache_status(self, updated_at: datetime | None) -> str:
+        return cache_status_for(updated_at, "official_price")
+
+    def is_stale(self, updated_at: datetime | None) -> bool:
+        return self.cache_status(updated_at) == "stale_cache"
+
+    def exchange_rate(self, live: bool = False) -> dict:
+        now = datetime.now()
+        return {
+            "_api_error": True,
+            "error_code": "EXCHANGE_RATE_DISABLED",
+            "error_message": "Nguon ty gia khong duoc dung trong luong gia nong san Viet Nam.",
+            "source_name": "Disabled",
+            "source_url": None,
+            "is_realtime": False,
+            "is_mock": False,
+            "cache_status": "miss",
+            "fetched_at": now,
+            "last_updated": now,
+        }
+
+    def _latest_db_price(self, db: Session, crop_name: str, region: str | None) -> MarketPrice | None:
+        try:
+            crop = ensure_crop(db, crop_name)
+            rows = (
+                db.query(MarketPrice)
+                .filter(MarketPrice.CropID == crop.CropID)
+                .order_by(desc(MarketPrice.PriceDate), desc(MarketPrice.FetchedAt), desc(MarketPrice.UpdatedAt))
+                .limit(200)
+                .all()
+            )
+            target_region = normalize_text(region or "")
+            fallback_row = None
+            for row in rows:
+                if not self._is_valid_price_cache(row):
+                    continue
+                if (row.SourceType or "") in {"global_commodity", "global_futures_reference", "global_reference"}:
+                    continue
+                if not target_region or normalize_text(row.Region) == target_region:
+                    return row
+                if fallback_row is None:
+                    fallback_row = row  # keep nearest match as fallback
+            return fallback_row  # return any-region data if no exact region match
+        except Exception:
+            db.rollback()
+            return None
+
+    @staticmethod
+    def _is_valid_price_cache(row: MarketPrice) -> bool:
+        source_name = row.SourceName or ""
+        source_type = row.SourceType or ""
+        source_url = row.SourceURL or ""
+        is_winmart = (
+            normalize_text(source_name) in {"winmart", "winmart vn"}
+            or source_type == "winmart_retail_price"
+            or "winmart.vn" in source_url.lower()
+        )
+        return is_winmart and is_real_cache_record(
+            source_url=row.SourceURL,
+            source_name=row.SourceName,
+            fetched_at=row.FetchedAt,
+            is_mock=row.IsMock,
+        )
+
+    def _row_to_current_response(
+        self,
+        db: Session,
+        row: MarketPrice,
+        *,
+        crop_name: str,
+        region: str,
+        cache_status: str,
+        refresh_result: dict | None,
+        warning: str | None = None,
+    ) -> dict:
+        current_price = float(row.PricePerKg or 0)
+        previous = self._previous_price(db, crop_name, region, row.PriceID)
+        price_change = round(current_price - previous, 2) if previous else 0.0
+        price_change_percent = round(price_change / previous * 100, 2) if previous else 0.0
+        fetched_at = row.FetchedAt or row.UpdatedAt or datetime.now()
+        is_live = cache_status == "live"
+        local_price = {
+            "price": round(current_price, 2),
+            "unit": self._display_unit(row),
+            "currency": "VND",
+            "source_name": row.SourceName,
+            "source_type": row.SourceType or "official_agriculture_price",
+            "source_url": row.SourceURL,
+            "is_mock": False,
+            "cache_status": cache_status,
+        }
+        payload = {
+            "crop_name": crop_name.strip(),
+            "crop": crop_name.strip(),
+            "region": region,
+            "current_price": round(current_price, 2),
+            "market_price": round(current_price, 2),
+            "price": round(current_price, 2),
+            "unit": self._display_unit(row),
+            "currency": "VND",
+            "price_change": price_change,
+            "price_change_percent": price_change_percent,
+            "trend": self._trend_from_change(price_change_percent),
+            "local_price": local_price,
+            "global_reference": None,
+            "source": "realtime_api" if is_live else "cache",
+            "source_type": row.SourceType or "official_agriculture_price",
+            "source_name": row.SourceName,
+            "source_url": row.SourceURL,
+            "fetched_at": fetched_at,
+            "observed_at": row.ObservedAt or datetime.combine(row.PriceDate or date.today(), datetime.min.time()),
+            "last_updated": fetched_at,
+            "price_date": row.PriceDate,
+            "confidence_score": float(row.ConfidenceScore or 0.86),
+            "confidence": float(row.ConfidenceScore or 0.86),
+            "is_mock": False,
+            "is_realtime": is_live,
+            "cache_status": cache_status,
+            "data_age_minutes": age_minutes(fetched_at),
+            "refresh_result": refresh_result,
+        }
+        if warning:
+            payload["warning"] = warning
+            payload["message"] = warning
+        return payload
+
+    @staticmethod
+    def _no_realtime_price_response(
+        *,
+        crop_name: str,
+        region: str,
+        refresh_result: dict | None,
+    ) -> dict:
+        payload = realtime_error(
+            code="REALTIME_PRICE_FAILED",
+            message="Không thể tải giá nông sản thực tế từ WinMart.",
+            source_name=WINMART_PRICE_SOURCE_NAME,
+            source_url=WINMART_PRICE_URL,
+            detail="; ".join(refresh_result.get("errors") or []) if refresh_result else None,
+        )
+        payload.update({"crop_name": crop_name.strip(), "region": region, "price": None, "refresh_result": refresh_result})
+        return payload
+
+    def _previous_price(self, db: Session, crop_name: str, region: str, exclude_price_id: int) -> float | None:
+        try:
+            crop = ensure_crop(db, crop_name)
+            rows = (
+                db.query(MarketPrice)
+                .filter(MarketPrice.CropID == crop.CropID, MarketPrice.PriceID != exclude_price_id)
+                .order_by(desc(MarketPrice.PriceDate), desc(MarketPrice.FetchedAt), desc(MarketPrice.UpdatedAt))
+                .limit(30)
+                .all()
+            )
+            target_region = normalize_text(region)
+            for row in rows:
+                if not self._is_valid_price_cache(row):
+                    continue
+                if normalize_text(row.Region) == target_region:
+                    return float(row.PricePerKg)
+            return None
+        except Exception:
+            db.rollback()
+            return None
+
+    @staticmethod
+    def _clean_crop(crop_name: str | None) -> str:
+        return normalize_text(crop_name or "lua") or "lua"
+
+    @staticmethod
+    def _clean_region(region: str | None) -> str:
+        return " ".join((region or "Vietnam").strip().split()) or "Vietnam"
+
+    @staticmethod
+    def _display_unit(row: MarketPrice) -> str:
+        return "VND/kg"
+
+    @staticmethod
+    def _trend_from_change(change_percent: float) -> str:
+        if change_percent > 1:
+            return "up"
+        if change_percent < -1:
+            return "down"
+        return "stable"
+
+
+price_aggregator_service = PriceAggregatorService()
